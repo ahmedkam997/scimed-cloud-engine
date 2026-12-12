@@ -1,0 +1,27 @@
+name: Private discovery recovery
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/discovery-recovery.yml'
+      - 'discovery_recovery.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: private-discovery-recovery
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Execute one server-authorized evidence probe
+        env:
+          SCIMED_GATEWAY_URL: ${{ secrets.SCIMED_GATEWAY_URL }}
+        run: node discovery_recovery.mjs
