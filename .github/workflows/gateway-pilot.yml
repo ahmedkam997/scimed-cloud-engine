@@ -1,0 +1,25 @@
+name: Private gateway synthetic pilot
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: original-gateway-synthetic
+  cancel-in-progress: false
+jobs:
+  pilot:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout reviewed commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Test client
+        run: node --test test_gateway_pilot_client.mjs
+      - name: Execute synthetic task only
+        env:
+          SCIMED_GATEWAY_URL: ${{ secrets.SCIMED_GATEWAY_URL }}
+        run: node gateway_pilot_client.mjs
