@@ -17,6 +17,9 @@ def main():
         if url not in (lit.NCBI+'esearch.fcgi', lit.NCBI+'efetch.fcgi', lit.EPMC+'search'):
             raise ValueError('unexpected endpoint')
         calls.append(url)
+        params = dict(params or {})
+        if not params.get('email', '').strip():
+            params.pop('email', None)
         return original(url, params, post)
     ok = {}
     with tempfile.TemporaryDirectory() as tmp:
