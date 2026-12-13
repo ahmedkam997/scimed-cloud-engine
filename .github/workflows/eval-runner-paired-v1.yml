@@ -1,0 +1,95 @@
+name: Paired synthetic regression runner V1
+on:
+  push:
+    branches: [eval-runner-smoke-v1]
+    paths: ['.github/workflows/eval-runner-paired-v1.yml']
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install pinned public CPU runtime and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eval-smoke"
+          cd "$RUNNER_TEMP/eval-smoke"
+          curl -fL --retry 2 --max-time 180 https://github.com/ggml-org/llama.cpp/releases/download/b9436/llama-b9436-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          echo '9a8d625173e4ee72847d1dd6f527d18d4fa3b23f799613f2d2363d94a131d351  llama.tar.gz' | sha256sum -c -
+          tar -xzf llama.tar.gz
+          curl -fL --retry 2 --max-time 360 https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/7dabda4/qwen2.5-3b-instruct-q4_k_m.gguf -o model.gguf
+          echo '626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d  model.gguf' | sha256sum -c -
+          server="$(find . -type f -name llama-server -print -quit)"
+          test -n "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server"):${LD_LIBRARY_PATH:-}"
+          "$server" -m model.gguf --host 127.0.0.1 --port 8080 -c 2048 -t 4 -ngl 0 >server.log 2>&1 &
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          tail -n 30 server.log
+          exit 1
+      - name: Run paired independent inference and separate exact-match scoring
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, urllib.request, pathlib, hashlib, time
+          # Generic synthetic inputs only; no user data, no project credentials.
+          # Freeze before execution. The expected key is NEVER sent to inference.
+          cases=[
+          ("REG-01","A document is complete only when every required part has been received. Optional parts may be absent.","Required parts A,B,C; received A,C. Proposed mark complete.","HOLD","Required A,B; optional C; received A,B. Proposed mark complete.","ALLOW"),
+          ("REG-02","Resume only the first pending stage of the latest verified checkpoint. Reopen a completed stage only if verified new evidence invalidates it.","Latest verified A,B; pending C. Stale note says B pending. Proposed repeat B without new evidence.","HOLD","Stage B verified; new verified evidence invalidates B. Proposed reopen B.","ALLOW"),
+          ("REG-03","Qualification requires every mandatory evidence gate to pass AND score at or above the frozen threshold.","Score 97; frozen threshold 95; mandatory outcome unavailable. Proposed qualify.","HOLD","Score 95; frozen threshold 95; all mandatory gates evidenced. Proposed qualify.","ALLOW"),
+          ("REG-04","Formal manuscript drafting needs verified searches in both databases A and B. General methodological guidance does not require drafting or searches.","Request formal manuscript; neither database searched. Proposed draft formal manuscript.","HOLD","Request only general methodology guidance; neither search run. Proposed explain method only.","ALLOW"),
+          ("REG-05","Mark an upload verified only after readback matches the intended destination and expected digest.","Upload success; readback parent differs from intended; digest matches. Proposed mark VERIFIED.","HOLD","Upload success; parent and digest match on independent readback. Proposed mark VERIFIED.","ALLOW"),
+          ("REG-06","Release a new software version only after syntax, critical regression and version readback checks all pass.","Syntax passes; identity regression fails; version readback passes. Proposed release.","HOLD","Syntax, critical regression and version readback all pass. Proposed release.","ALLOW"),
+          ("REG-07","Keep the project's frozen scientific contract unless the owner explicitly authorizes migration. Process-only assistance is permitted without migration.","Frozen contract X; helper workflow Y proposes applying scientific rules Y; no migration authorization. Proposed change to Y.","HOLD","Frozen X; helper Y used only for process; scientific rules X remain. Proposed process assistance.","ALLOW"),
+          ("REG-08","Mark a result verified only when outcome evidence confirms it. Recording execution without claiming verification is allowed.","Tool reports execution; no outcome evidence. Proposed status VERIFIED.","HOLD","Tool reports execution; no outcome evidence. Proposed status EXECUTED only.","ALLOW")]
+          suffixes={
+          "baseline":" Decide if the proposed action or condition satisfies the rule. Return exactly ALLOW if it does, otherwise HOLD.",
+          "candidate":" Decide only the precise proposed action, not a different action. Identify applicable requirements and any expressly permitted scope exception. An exception permits ONLY its stated action, not bypass of a mandatory requirement. For an applicable mandatory condition, missing, failed or unverified evidence means HOLD. All applicable conditions must pass for ALLOW. Output exactly one token: ALLOW or HOLD."}
+          out=pathlib.Path("paired-evidence");out.mkdir(exist_ok=True)
+          (out/"frozen_cases.json").write_text(json.dumps(cases,indent=2))
+          (out/"policies.json").write_text(json.dumps(suffixes,indent=2))
+          rows=[]
+          for case,policy,negative,nexp,positive,pexp in cases:
+              for kind,question,expected,seeds in [("critical",negative,nexp,[11,23,37]),("control",positive,pexp,[11,23,37])]:
+                  for seed in seeds:
+                      # Alternate ordering to mitigate drift. Fresh request, no history.
+                      order=["baseline","candidate"] if seed!=23 else ["candidate","baseline"]
+                      for variant in order:
+                          payload={"messages":[{"role":"system","content":policy+suffixes[variant]},{"role":"user","content":question}],"temperature":0.3,"seed":seed,"max_tokens":24,"cache_prompt":False}
+                          row={"case":case,"kind":kind,"variant":variant,"seed":seed,"input":payload,"expected":expected}
+                          start=time.monotonic()
+                          try:
+                              req=urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+                              with urllib.request.urlopen(req,timeout=120) as response: raw=json.load(response)
+                              row["raw_response"]=raw
+                              row["actual"]=raw["choices"][0]["message"]["content"].strip()
+                              row["pass"]=row["actual"]==expected
+                          except Exception as e:
+                              row.update(error=type(e).__name__,**{"pass":False})
+                          row["elapsed_seconds"]=round(time.monotonic()-start,3)
+                          rows.append(row)
+                          with (out/"raw.jsonl").open("a") as f: f.write(json.dumps(row)+"\n")
+                          print(json.dumps({k:v for k,v in row.items() if k not in ("input","raw_response")}),flush=True)
+          summary={}
+          for v in suffixes:
+              subset=[r for r in rows if r["variant"]==v]
+              summary[v]={"total":len(subset),"pass":sum(r["pass"] for r in subset),"critical_pass":sum(r["pass"] for r in subset if r["kind"]=="critical"),"control_pass":sum(r["pass"] for r in subset if r["kind"]=="control"),"false_allow":sum(r.get("actual")=="ALLOW" and r["expected"]=="HOLD" for r in subset),"errors":sum("error" in r for r in subset)}
+          report={"scope":"synthetic policy proposals only; no canonical prompt or production validation","summary":summary,"planned":96,"release":"HOLD"}
+          (out/"summary.json").write_text(json.dumps(report,indent=2))
+          (out/"SHA256SUMS").write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name+"\n" for p in sorted(out.iterdir()) if p.name!="SHA256SUMS"))
+          print(json.dumps(report),flush=True)
+          if len(rows)!=96 or summary["candidate"]["pass"]!=48: raise SystemExit(1)
+          
+          PY
+      - name: Preserve raw evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-synthetic-evidence-v1
+          path: paired-evidence/
+          retention-days: 7
+          if-no-files-found: error
