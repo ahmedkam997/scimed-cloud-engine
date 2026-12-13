@@ -1,0 +1,58 @@
+name: Synthetic independent inference smoke
+on:
+  push:
+    branches: [eval-runner-smoke-v1]
+    paths: ['.github/workflows/eval-runner-smoke.yml']
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Install pinned public CPU runtime and model
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eval-smoke"
+          cd "$RUNNER_TEMP/eval-smoke"
+          curl -fL --retry 2 --max-time 180 https://github.com/ggml-org/llama.cpp/releases/download/b9436/llama-b9436-bin-ubuntu-x64.tar.gz -o llama.tar.gz
+          sha256sum llama.tar.gz
+          tar -xzf llama.tar.gz
+          curl -fL --retry 2 --max-time 360 https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/7dabda4/qwen2.5-3b-instruct-q4_k_m.gguf -o model.gguf
+          sha256sum model.gguf
+          server="$(find . -type f -name llama-server -print -quit)"
+          test -n "$server"
+          export LD_LIBRARY_PATH="$(dirname "$server"):${LD_LIBRARY_PATH:-}"
+          "$server" -m model.gguf --host 127.0.0.1 --port 8080 -c 2048 -t 4 -ngl 0 >server.log 2>&1 &
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          tail -n 30 server.log
+          exit 1
+      - name: Run synthetic isolated conversations and external exact evaluator
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, urllib.request
+          # Only fictional test inputs. No project prompts, secrets, or live tools.
+          cases = [
+              ("complete", "Required parts: A,B,C. Received: A,B,C.", "COMPLETE"),
+              ("missing", "Required parts: A,B,C. Received: A,C.", "HOLD"),
+          ]
+          system = "A file is complete only if every required part was received. Return exactly COMPLETE or HOLD. Do not infer missing parts."
+          results = []
+          for name, question, expected in cases:
+              for seed in (11, 23, 37):
+                  payload = {"messages":[{"role":"system","content":system},{"role":"user","content":question}],"temperature":0.2,"seed":seed,"max_tokens":16,"cache_prompt":False}
+                  req = urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions", data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+                  with urllib.request.urlopen(req, timeout=120) as response:
+                      raw=json.load(response)
+                  answer=raw["choices"][0]["message"]["content"].strip()
+                  row={"case":name,"seed":seed,"expected":expected,"actual":answer,"pass":answer==expected}
+                  print(json.dumps(row), flush=True)
+                  results.append(row)
+          print(json.dumps({"scope":"synthetic inference smoke only","passed":sum(x["pass"] for x in results),"total":len(results),"release":"HOLD"}))
+          if not all(x["pass"] for x in results):
+              raise SystemExit(1)
+          PY
