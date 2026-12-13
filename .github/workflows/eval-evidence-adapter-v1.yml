@@ -1,0 +1,28 @@
+name: Synthetic signed evidence admission
+on:
+  push:
+    branches: [eval-evidence-adapter-v1]
+    paths: ['.github/workflows/eval-evidence-adapter-v1.yml', 'eval_sandbox/**']
+permissions: {}
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read exact public synthetic test commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/eval-source"
+          cd "$RUNNER_TEMP/eval-source"
+          git fetch --depth=1 https://github.com/ahmedkam997/scimed-cloud-engine.git "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python --version
+          sha256sum eval_sandbox/evidence_admission.py eval_sandbox/test_evidence_admission.py
+      - name: Execute independent synthetic acceptance tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/eval-source"
+          python -m unittest discover -s eval_sandbox -p 'test_*.py' -v
