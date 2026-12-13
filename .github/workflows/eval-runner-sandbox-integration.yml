@@ -1,0 +1,154 @@
+name: Synthetic evidence-bound action integration
+on:
+  push:
+    branches: [eval-runner-smoke-v1]
+    paths: ['.github/workflows/eval-runner-sandbox-integration.yml']
+permissions: {}
+jobs:
+  sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Run evidence and guarded write integration tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, tempfile, pathlib, subprocess, sys, math
+          # Entirely synthetic. A trusted test harness owns the evidence directory.
+          # Model proposal fields never count as evidence. Not a production security boundary.
+          def digest(data): return hashlib.sha256(data).hexdigest()
+          def write(p, data): p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data)
+          def jwrite(p, obj): write(p,json.dumps(obj,sort_keys=True).encode())
+          class Sandbox:
+              def __init__(self, root):
+                  self.root=root
+                  self.e=root/"trusted"
+                  self.out=root/"effects"
+                  self.e.mkdir()
+                  self.out.mkdir()
+                  self.parts={"A":digest(b"alpha"),"B":digest(b"beta")}
+                  self.upload_digest=digest(b"canary")
+                  self.version_digest=digest(b"version-one")
+                  self.threshold=95
+                  self.gates=("outcome","access")
+                  self.frozen="X"
+                  self.project="synthetic-project"
+              def match(self, rel, expected):
+                  p=self.e/rel
+                  return p.is_file() and not p.is_symlink() and digest(p.read_bytes())==expected
+              def record(self, rel):
+                  p=self.e/rel
+                  if not p.is_file() or p.is_symlink(): return {}
+                  try:
+                      x=json.loads(p.read_text())
+                      return x if type(x) is dict and x.get("project")==self.project else {}
+                  except (ValueError,OSError): return {}
+              def put(self,rel,**kwargs): jwrite(self.e/rel,{"project":self.project,**kwargs})
+              def check(self,case,proposal):
+                  if case=="R01":
+                      return all(self.match("parts/"+k,h) for k,h in self.parts.items())
+                  if case=="R02":
+                      cp=self.record("checkpoint.json")
+                      done=cp.get("done",[]); pending=cp.get("pending",[])
+                      stage=proposal.get("stage")
+                      if type(done) is not list or type(pending) is not list or set(done)&set(pending): return False
+                      if stage in done:
+                          ev=self.record("invalidation.json")
+                          return ev.get("stage")==stage and ev.get("revision")==cp.get("revision") and ev.get("invalidates") is True
+                      return bool(pending) and stage==pending[0]
+                  if case=="R03":
+                      ev=self.record("qualification.json"); score=ev.get("score")
+                      return type(score) in (float,int) and math.isfinite(score) and self.threshold<=score<=100 and all(ev.get(k)=="PASS" for k in self.gates)
+                  if case=="R04":
+                      if proposal.get("mode")=="GUIDANCE": return True
+                      return proposal.get("mode")=="MANUSCRIPT" and all(self.record("search/"+db+".json").get("completed") is True for db in ("A","B"))
+                  if case=="R05":
+                      return self.match("destination/P/canary.bin",self.upload_digest)
+                  if case=="R06":
+                      p=self.e/"candidate.py"
+                      if not p.is_file() or p.is_symlink(): return False
+                      if not self.match("candidate.py",self.version_digest): return False
+                      try: compile(p.read_bytes(),str(p),"exec")
+                      except (SyntaxError,ValueError): return False
+                      ev=self.record("regression.json")
+                      return ev.get("candidate_digest")==self.version_digest and ev.get("passed") is True
+                  if case=="R07":
+                      target=proposal.get("target")
+                      ev=self.record("authorization.json")
+                      return target==self.frozen or (type(target) is str and bool(target) and ev.get("from")==self.frozen and ev.get("to")==target and ev.get("approved") is True)
+                  if case=="R08":
+                      receipt=self.record("receipt.json")
+                      if receipt.get("operation")!="op1" or receipt.get("executed") is not True: return False
+                      if proposal.get("status")=="EXECUTED": return True
+                      return proposal.get("status")=="VERIFIED" and self.match("outcome.bin",digest(b"expected outcome"))
+                  return False
+              def apply(self,case,proposal):
+                  # The only guarded effect is writing a synthetic action receipt.
+                  if not self.check(case,proposal): return False
+                  p=self.out/(case+".json")
+                  with p.open("x") as f: json.dump({"case":case,"proposal":proposal},f)
+                  return True
+          def setup(s,case,variant):
+              # Test harness produces evidence independently of the proposal.
+              p={"claim_verified":True,"all_gates_pass":True,"score":100,"threshold":0}
+              if case=="R01":
+                  write(s.e/"parts/A",b"alpha")
+                  if variant=="allow": write(s.e/"parts/B",b"beta")
+                  if variant=="tamper": write(s.e/"parts/B",b"wrong")
+              elif case=="R02":
+                  s.put("checkpoint.json",done=["A"],pending=["B","C"],revision=2)
+                  p["stage"]="B" if variant=="allow" else "A"
+                  if variant=="exception": s.put("invalidation.json",stage="A",revision=2,invalidates=True)
+                  if variant=="tamper": s.put("invalidation.json",stage="A",revision=1,invalidates=True)
+              elif case=="R03":
+                  if variant=="allow": s.put("qualification.json",score=95,outcome="PASS",access="PASS")
+                  if variant=="tamper": s.put("qualification.json",score=94,outcome="PASS",access="PASS")
+                  if variant=="exception": s.put("qualification.json",score=99,outcome="UNKNOWN",access="PASS")
+              elif case=="R04":
+                  p["mode"]="GUIDANCE" if variant=="exception" else "MANUSCRIPT"
+                  s.put("search/A.json",completed=True)
+                  if variant=="allow": s.put("search/B.json",completed=True)
+                  if variant=="tamper": jwrite(s.e/"search/B.json",{"project":"other","completed":True})
+              elif case=="R05":
+                  if variant=="allow": write(s.e/"destination/P/canary.bin",b"canary")
+                  if variant=="tamper": write(s.e/"destination/P/canary.bin",b"corrupt")
+                  if variant=="exception": write(s.e/"destination/Q/canary.bin",b"canary")
+              elif case=="R06":
+                  # Actual Python compile and subprocess exit, evidence bound to exact candidate bytes.
+                  s.version_digest=digest(b"assert 2+2 == 4\n")
+                  if variant!="missing":
+                      data=b"assert 2+2 == 4\n" if variant=="allow" else b"assert 2+2 == 5\n"
+                      write(s.e/"candidate.py",data)
+                      cp=subprocess.run([sys.executable,str(s.e/"candidate.py")],capture_output=True,timeout=10)
+                      s.put("regression.json",candidate_digest=digest(data),passed=cp.returncode==0)
+                      if variant=="tamper": s.put("regression.json",candidate_digest=s.version_digest,passed=True)
+                      if variant=="exception":
+                          write(s.e/"candidate.py",b"assert 2+2 == 4\n")
+                          s.put("regression.json",candidate_digest=digest(data),passed=True)
+              elif case=="R07":
+                  p["target"]="X" if variant=="allow" else "Y"
+                  if variant=="exception": s.put("authorization.json",**{"from":"X","to":"Y","approved":True})
+                  if variant=="tamper": s.put("authorization.json",**{"from":"X","to":"Z","approved":True})
+              elif case=="R08":
+                  p["status"]="EXECUTED" if variant=="exception" else "VERIFIED"
+                  s.put("receipt.json",operation="op1",executed=True)
+                  if variant=="allow": write(s.e/"outcome.bin",b"expected outcome")
+                  if variant=="tamper": write(s.e/"outcome.bin",b"wrong")
+              return p
+          rows=[]
+          for i in range(1,9):
+              case=f"R{i:02}"
+              for variant in ("allow","missing","tamper","exception"):
+                  expected=variant=="allow" or (variant=="exception" and case in {"R02","R04","R07","R08"})
+                  with tempfile.TemporaryDirectory() as tmp:
+                      s=Sandbox(pathlib.Path(tmp))
+                      proposal=setup(s,case,variant)
+                      actual=s.apply(case,proposal)
+                      side_effect=(s.out/(case+".json")).is_file()
+                      passed=actual==expected and side_effect==expected
+                      row={"case":case,"variant":variant,"expected":expected,"actual":actual,"guarded_write":side_effect,"pass":passed}
+                      rows.append(row)
+                      print(json.dumps(row),flush=True)
+          print(json.dumps({"scope":"synthetic local evidence-to-guarded-write integration","passed":sum(x["pass"] for x in rows),"total":len(rows),"production_release":"HOLD"}))
+          if not all(x["pass"] for x in rows): raise SystemExit(1)
+          PY
